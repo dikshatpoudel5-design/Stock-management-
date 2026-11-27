@@ -6,10 +6,9 @@ import { useSession } from '../state/session.js';
 import { buildReport, monthlySales } from '../lib/ledger.js';
 import { daysBetween, dayKey, fmtDateTime, fmtMonthKey, METHOD_SHORT, money, plural, productLabel, sumBy, todayKey } from '../lib/utils.js';
 import { stockState, MOVE_LABEL } from './Products.jsx';
-import BackupStatus from '../components/BackupStatus.jsx';
-import { formatBytes, readStorage, storageStatus } from '../lib/storageStatus.js';
-import { requestPersistence } from '../db/idb.js';
-import { useToast } from '../state/toast.jsx';
+import { useBackupOverview } from '../components/BackupStatus.jsx';
+import { backupAttention } from '../db/backup.js';
+import { readStorage, storageStatus } from '../lib/storageStatus.js';
 
 /* Single-series monthly bar chart (validated colour, hover tooltip, screen-reader table). */
 function MonthlyChart({ series }) {
@@ -63,7 +62,6 @@ export default function Dashboard() {
   const { user, can } = useSession();
   const [storage, setStorage] = useState(null);
   const [hideImport, setHideImport] = useState(() => { try { return !!sessionStorage.getItem('kheral_hide_import'); } catch { return false; } });
-  const toast = useToast();
   const today = todayKey();
   const fin = can('dashboard.finance');
   const r = useMemo(() => buildReport(data, ledger, today, today), [data, ledger, today]);
@@ -78,12 +76,10 @@ export default function Dashboard() {
   }, [data]);
   const store = storage ? storageStatus(storage.estimate, data.settings.storageWarnPct) : null;
 
-  async function askPersist() {
-    const res = await requestPersistence();
-    setStorage(await readStorage());
-    if (res.persisted) toast.ok('The browser will now keep this data even when the disk is nearly full.');
-    else toast.info('The browser declined. In Chrome or Edge, install the app (install icon in the address bar) or bookmark this page, then try again.', 12000);
-  }
+  // Backup: only real problems reach the dashboard (failed, or overdue). Routine status lives in Settings → Data Management.
+  const [backupInfo] = useBackupOverview();
+  const firstRecordAt = useMemo(() => [...data.products.map((p) => p.createdAt), ...data.sales.map((x) => x.date)].filter(Boolean).sort()[0] || null, [data.products, data.sales]);
+  const backupIssue = can('data.export') && backupInfo ? backupAttention(backupInfo, { firstRecordAt }) : null;
 
   function hideImportMsg() {
     try { sessionStorage.setItem('kheral_hide_import', '1'); } catch { /* ignore */ }
@@ -102,11 +98,11 @@ export default function Dashboard() {
   if (init?.migrated && !hideImport) alerts.push(['info', <>{init.migrated}. <button type="button" className="alert-btn" onClick={hideImportMsg}>OK, hide</button></>]);
   if (store && (store.level === 'warn' || store.level === 'critical')) {
     alerts.push([store.level === 'critical' ? 'bad' : 'warn', <>
-      Browser storage is {store.level === 'critical' ? 'almost completely' : ''} {Math.round(store.pct)}% full ({formatBytes(store.usage)} of {formatBytes(store.quota)}; {formatBytes(store.free)} left). New records may fail to save. Back up now and free up disk space.{' '}
-      {storage.persisted === false && <button type="button" className="alert-btn" onClick={askPersist}>Request permanent storage</button>}
-      <a className="alert-btn" href="#/data">Storage details</a>
+      {store.level === 'critical' ? 'Storage is almost full' : 'Storage is running low'} — new records may fail to save. Back up and free up disk space.{' '}
+      <a className="alert-btn" href="#/settings/data">Open Data Management</a>
     </>]);
   }
+  if (backupIssue) alerts.push([backupIssue.level, <>{backupIssue.text} <a className="alert-btn" href="#/settings/data">Open Backup &amp; Restore</a></>]);
   if (out.length) alerts.push(['bad', <><a href="#/products">{out.length} product(s) out of stock</a>: {out.slice(0, 4).map(productLabel).join(', ')}{out.length > 4 ? '…' : ''}</>]);
   if (low.length) alerts.push(['warn', <><a href="#/products">{low.length} product(s) low on stock</a>: {low.slice(0, 4).map((p) => productLabel(p) + ' (' + p.qty + ')').join(', ')}{low.length > 4 ? '…' : ''}</>]);
   if (can('customers.view') && overdue.length) alerts.push(['warn', <><a href="#/customers">{overdue.length} customer(s)</a> have dues older than 30 days ({money(sumBy(overdue, (o) => o.t.due))}).</>]);
@@ -131,8 +127,6 @@ export default function Dashboard() {
           {alerts.map(([k, t], i) => <div key={i} className={'alert alert-' + k}><AlertIcon /><span>{t}</span></div>)}
         </div>
       )}
-
-      {can('data.export') && <BackupStatus />}
 
       <div className="stats4">
         <Stat k="Products" v={active.length} n={sumBy(active, (p) => Math.max(0, p.qty)) + ' units in stock'} href="#/products" />

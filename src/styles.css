@@ -360,3 +360,8 @@ html,body{background:#fff!important}
 .meter-fill{display:block;height:100%;background:var(--green)}
 .meter-warn{background:var(--amber)}.meter-critical{background:var(--red)}
 .pre{white-space:pre-wrap;font-family:inherit;margin:0}
+
+/* ---------- settings sub-navigation ---------- */
+.subtabs{display:flex;flex-wrap:wrap;gap:8px}
+.subtabs .chip{text-decoration:none;color:var(--ink)}
+.subtabs .chip-on{color:#fff}

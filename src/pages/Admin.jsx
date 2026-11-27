@@ -8,6 +8,7 @@ import { ROLES } from '../lib/permissions.js';
 import { passwordProblem } from '../lib/defaults.js';
 import { useToast } from '../state/toast.jsx';
 import { navigate } from '../state/router.js';
+import DataPage from './DataBackup.jsx';
 import { fmtDateTime, matches, tokensOf } from '../lib/utils.js';
 
 const ROLE_HELP = {
@@ -118,7 +119,7 @@ export function AuditPage() {
   );
 }
 
-export function SettingsPage() {
+export function SettingsPage({ section = 'general' }) {
   const { data, run } = useData();
   const { user, can } = useSession();
   const toast = useToast();
@@ -156,9 +157,19 @@ export function SettingsPage() {
     redirectTimer.current = setTimeout(() => navigate('/dashboard'), 1500);
   }
 
+  const showData = can('data.export') && !user.mustChangePassword;
+  const tab = section === 'data' && showData ? 'data' : 'general';
   return (
-    <section className="stack" style={{ maxWidth: 860 }}>
+    <section className="stack">
       <PageHead title="Settings" />
+      {showData && (
+        <nav className="subtabs" aria-label="Settings sections">
+          <a href="#/settings" className={'chip' + (tab === 'general' ? ' chip-on' : '')} aria-current={tab === 'general' ? 'page' : undefined}>General</a>
+          <a href="#/settings/data" className={'chip' + (tab === 'data' ? ' chip-on' : '')} aria-current={tab === 'data' ? 'page' : undefined}>Data Management</a>
+        </nav>
+      )}
+      {tab === 'data' ? <DataPage /> : (
+      <div className="stack" style={{ maxWidth: 860 }}>
       <form className="card pad stack-sm" onSubmit={changePw} noValidate>
         <h2 className="h sub-title">My password</h2>
         {(user.defaultPassword || user.mustChangePassword) && <p className="warn-msg">Please change {user.defaultPassword ? 'the original shared password' : 'your temporary password'} now.</p>}
@@ -192,6 +203,8 @@ export function SettingsPage() {
           <div><button type="submit" className="btn btn-amber" disabled={busy}>Save settings</button></div>
         </fieldset>
       </form>
+      </div>
+      )}
     </section>
   );
 }

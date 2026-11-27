@@ -2,7 +2,7 @@
 import { Component, useEffect, useState } from 'react';
 import { flushSync } from 'react-dom';
 import {
-  AlertIcon, BoxIcon, CartIcon, ChartIcon, DatabaseIcon, GearIcon, HomeIcon, ListIcon, Logo, LogoutIcon, MenuIcon,
+  AlertIcon, BoxIcon, CartIcon, ChartIcon, GearIcon, HomeIcon, ListIcon, Logo, LogoutIcon, MenuIcon,
   ReceiptIcon, ShieldIcon, TruckIcon, UsersIcon, WalletIcon, XIcon
 } from './components/icons.jsx';
 import { useRoute } from './state/router.js';
@@ -21,7 +21,6 @@ import { CustomersPage, CustomerDetail, SuppliersPage, SupplierDetail } from './
 import PaymentsPage from './pages/Payments.jsx';
 import ExpensesPage from './pages/Expenses.jsx';
 import ReportsPage from './pages/Reports.jsx';
-import DataPage from './pages/DataBackup.jsx';
 import { UsersPage, AuditPage, SettingsPage } from './pages/Admin.jsx';
 
 const NAV = [
@@ -35,7 +34,6 @@ const NAV = [
   ['payments', 'Payments & Dues', WalletIcon, 'payments.view'],
   ['expenses', 'Expenses', ListIcon, 'expenses.view'],
   ['reports', 'Reports', ChartIcon, 'reports.view'],
-  ['data', 'Backup & Data', DatabaseIcon, 'data.export'],
   ['audit', 'Activity Log', ShieldIcon, 'audit.view'],
   ['users', 'Users', UsersIcon, 'users.manage'],
   ['settings', 'Settings', GearIcon, 'dashboard.view']
@@ -63,6 +61,10 @@ class Boundary extends Component {
 function Denied() {
   return <div className="card empty"><p className="h sub-title">Not available for your role</p><p className="muted">Ask the owner if you need access to this section.</p></div>;
 }
+function Redirect({ to }) {
+  useEffect(() => { location.replace(to); }, [to]);
+  return null;
+}
 function NotFound() {
   return <div className="card empty"><p className="h sub-title">Page not found</p><a className="btn" href="#/dashboard">Go to dashboard</a></div>;
 }
@@ -87,10 +89,10 @@ function routeView(parts, can) {
     case 'payments': return guard('payments.view', <PaymentsPage />);
     case 'expenses': return guard('expenses.view', <ExpensesPage />);
     case 'reports': return guard('reports.view', <ReportsPage />);
-    case 'data': return guard('data.export', <DataPage />);
+    case 'data': return <Redirect to="#/settings/data" />; // old address of Backup & Data
     case 'audit': return guard('audit.view', <AuditPage />);
     case 'users': return guard('users.manage', <UsersPage />);
-    case 'settings': return <SettingsPage />;
+    case 'settings': return b === 'data' ? guard('data.export', <SettingsPage section="data" />) : <SettingsPage />;
     default: return <NotFound />;
   }
 }

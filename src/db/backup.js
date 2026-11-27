@@ -160,7 +160,7 @@ export async function restoreBackup(user, obj, label) {
   // Verify what was written.
   const after = await readAll(DATA_STORES);
   const bad = DATA_STORES.filter((s) => s !== 'auditLog' && after[s].length !== counts[s]);
-  if (bad.length) throw new Error('Restore check failed for: ' + bad.join(', ') + '. Restore the snapshot “Before restoring…” from Backup & Data.');
+  if (bad.length) throw new Error('Restore check failed for: ' + bad.join(', ') + '. Restore the snapshot “Before restoring…” from Settings → Data Management.');
   return counts;
 }
 
@@ -269,11 +269,22 @@ async function usableFolder(interactive) {
   return perm === 'granted' ? { dir } : { dir: null, reason: 'The browser needs your permission again to write to “' + dir.name + '”.' };
 }
 
+/* Orders backup file names newest first. "…_HHMMSS.json" < "…_HHMMSS-2.json" < "…_HHMMSS-3.json" (same second). */
+function versionKey(name) {
+  const m = /^(kheral-backup-\d{4}-\d{2}-\d{2})(?:_(\d{6})(?:-(\d+))?)?\.json$/.exec(name);
+  if (!m) return name;
+  return m[1] + '_' + (m[2] || '000000') + '_' + String(Number(m[3] || 1)).padStart(4, '0');
+}
+export function newestFirst(a, b) {
+  const ka = versionKey(a), kb = versionKey(b);
+  return ka < kb ? 1 : ka > kb ? -1 : 0;
+}
+
 async function pruneFolder(dir, keep) {
   if (!keep) return 0;
   const names = [];
   for await (const [name, h] of dir.entries()) if (h.kind === 'file' && FILE_RE.test(name)) names.push(name);
-  names.sort().reverse();
+  names.sort(newestFirst);
   let removed = 0;
   for (const name of names.slice(keep)) { await dir.removeEntry(name); removed++; }
   return removed;
@@ -288,7 +299,7 @@ export async function listFolderBackups({ interactive = false } = {}) {
     const f = await h.getFile();
     out.push({ name, size: f.size, modified: new Date(f.lastModified).toISOString() });
   }
-  return out.sort((a, b) => (a.name < b.name ? 1 : -1));
+  return out.sort((a, b) => newestFirst(a.name, b.name));
 }
 
 export async function readFolderBackup(name) {
@@ -387,7 +398,20 @@ export async function runScheduledBackupIfDue() {
   return go();
 }
 
-/* Everything the dashboard / backup page needs to describe backup health. Pure — exported for tests. */
+/* Does backup need the owner's attention on the dashboard? Only for real problems — never routine status.
+ * firstRecordAt: when the first product/sale was created (null if the shop has no records). Pure — exported for tests. */
+export function backupAttention(d, { firstRecordAt = null, now = Date.now() } = {}) {
+  if (d.lastAttempt?.status === 'failed') return { level: 'bad', text: 'The last backup failed.' };
+  if (!firstRecordAt) return null;
+  if (!d.lastDurable) {
+    return (now - Date.parse(firstRecordAt)) / 86400000 > 3 ? { level: 'warn', text: 'Your shop records have not been backed up yet.' } : null;
+  }
+  const limit = Math.max(7, d.limitDays || 7);
+  if (d.ageDays > limit) return { level: 'warn', text: 'No backup in the last ' + Math.floor(d.ageDays) + ' days.' };
+  return null;
+}
+
+/* Everything the backup settings page needs to describe backup health. Pure — exported for tests. */
 export function describeBackups(cfg, history, folder, now = Date.now()) {
   const lastDurable = history.find((h) => h.status === 'success');
   const lastAttempt = history[0] || null;
@@ -399,7 +423,7 @@ export function describeBackups(cfg, history, folder, now = Date.now()) {
   if (!lastDurable || ageDays > limitDays) level = 'warn';
   if (lastAttempt?.status === 'failed') level = 'bad';
   return {
-    level, automatic, folderReady, needsPermission: folder?.state === 'prompt', folderName: folder?.name || null,
+    level, automatic, folderReady, limitDays, needsPermission: folder?.state === 'prompt', folderName: folder?.name || null,
     lastDurable, lastAttempt, ageDays,
     mode: automatic ? SCHEDULES[cfg.schedule] + (folderReady ? ' to folder “' + folder.name + '”' : folder?.state === 'prompt' ? ' — paused until you allow folder access' : ' — no folder chosen, kept in browser only') : 'Off (manual only)'
   };

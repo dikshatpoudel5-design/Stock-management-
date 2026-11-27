@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { storageStatus } from '../src/lib/storageStatus.js';
-import { backupFileName, checksumOf, describeBackups, isBackupDue, validateBackup } from '../src/db/backup.js';
+import { backupAttention, backupFileName, checksumOf, describeBackups, isBackupDue, newestFirst, validateBackup } from '../src/db/backup.js';
 import { isDefaultCredential, passwordProblem } from '../src/lib/defaults.js';
 
 const MB = 1024 * 1024;
@@ -58,6 +58,11 @@ test('backup status: only real backup files count as the last successful backup'
   assert.equal(describeBackups({ schedule: 'daily' }, [{ at: '2026-11-27T05:59:00Z', status: 'failed', error: 'x' }, ...hist], { state: 'granted', name: 'USB' }, now).level, 'bad');
   assert.equal(describeBackups({ schedule: 'manual' }, [], { state: 'none' }, now).automatic, false);
   assert.match(describeBackups({ schedule: 'daily' }, [], { state: 'prompt', name: 'USB' }, now).mode, /paused/);
+});
+
+test('same-second versions sort after the base file (pruning keeps the newest)', () => {
+  const names = ['kheral-backup-2026-11-27_161840.json', 'kheral-backup-2026-11-27_161840-2.json', 'kheral-backup-2026-11-27_161838.json', 'kheral-backup-2026-11-26.json', 'kheral-backup-2026-11-27_161840-10.json'];
+  assert.deepEqual(names.sort(newestFirst), ['kheral-backup-2026-11-27_161840-10.json', 'kheral-backup-2026-11-27_161840-2.json', 'kheral-backup-2026-11-27_161840.json', 'kheral-backup-2026-11-27_161838.json', 'kheral-backup-2026-11-26.json']);
 });
 
 test('backup file names are versioned in Nepal time', () => {
@@ -125,4 +130,19 @@ test('password rules and default-password detection', () => {
   assert.equal(isDefaultCredential('prabhupada108', 'srillaprabhupada'), true);
   assert.equal(isDefaultCredential('prabhupada108', 'Tyres2026!'), false);
   assert.equal(isDefaultCredential('someone', 'srillaprabhupada'), false);
+});
+
+test('dashboard backup alert only for real problems', () => {
+  const now = Date.parse('2026-11-27T06:00:00Z');
+  const d = (hist, folder = { state: 'granted', name: 'USB' }, cfg = { schedule: 'daily' }) => describeBackups(cfg, hist, folder, now);
+  const recent = [{ at: '2026-11-27T01:00:00Z', status: 'success', destination: 'folder' }];
+  assert.equal(backupAttention(d(recent), { firstRecordAt: '2026-01-01T00:00:00Z', now }), null, 'healthy → nothing');
+  assert.equal(backupAttention(d([{ at: '2026-11-25T01:00:00Z', status: 'success' }]), { firstRecordAt: '2026-01-01T00:00:00Z', now }), null, '2 days old (routine) → nothing');
+  assert.equal(backupAttention(d([], { state: 'none' }), { firstRecordAt: null, now }), null, 'empty shop → nothing');
+  assert.equal(backupAttention(d([], { state: 'none' }), { firstRecordAt: '2026-11-26T00:00:00Z', now }), null, 'new shop, first days → nothing');
+  assert.match(backupAttention(d([], { state: 'none' }), { firstRecordAt: '2026-11-01T00:00:00Z', now }).text, /not been backed up/);
+  assert.match(backupAttention(d([{ at: '2026-11-10T00:00:00Z', status: 'success' }]), { firstRecordAt: '2026-01-01T00:00:00Z', now }).text, /No backup in the last 17 days/);
+  const failed = backupAttention(d([{ at: '2026-11-27T05:00:00Z', status: 'failed', error: 'x' }, ...recent]), { firstRecordAt: '2026-01-01T00:00:00Z', now });
+  assert.equal(failed.level, 'bad');
+  assert.match(failed.text, /failed/);
 });

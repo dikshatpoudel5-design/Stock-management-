@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Field, PageHead, useConfirm, Loading } from '../components/ui.jsx';
+import { Field, useConfirm, Loading } from '../components/ui.jsx';
 import { DownloadIcon, UploadIcon } from '../components/icons.jsx';
 import { useData } from '../state/data.jsx';
 import { useSession } from '../state/session.js';
@@ -386,7 +386,10 @@ export default function DataPage() {
 
   return (
     <section className="stack">
-      <PageHead title="Backup & Data" sub="Records are stored in this browser on this computer only. Backups protect them if the browser data is cleared or the computer fails." />
+      <div className="stack-xs">
+        <h2 className="h sub-title">Data Management · Backup &amp; Restore</h2>
+        <p className="muted">Records are stored in this browser on this computer only. Backups protect them if the browser data is cleared or the computer fails.</p>
+      </div>
 
       <div className="two-col">
         <BackupSettings info={info} refresh={refresh} onBackup={backupNow} busy={busy} />

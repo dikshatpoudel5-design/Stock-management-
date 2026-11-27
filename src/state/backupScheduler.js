@@ -18,12 +18,11 @@ export function useBackupScheduler(toast) {
         const e = await runScheduledBackupIfDue();
         if (e && !stopped) {
           window.dispatchEvent(new CustomEvent(BACKUP_EVENT, { detail: e }));
-          if (e.status === 'success') toast.info('Automatic backup saved: ' + e.fileName);
-          else if (e.status === 'partial') toast.info('Automatic backup kept inside this browser only — open Backup & Data to allow folder access.', 9000);
-          else toast.error('Automatic backup failed: ' + e.error);
+          // Routine results are shown in Settings → Data Management, not as pop-ups. Only failures interrupt.
+          if (e.status === 'failed') toast.error('Automatic backup failed. Open Settings → Data Management for details.');
         }
-      } catch (err) {
-        if (!stopped) toast.error('Automatic backup failed: ' + (err?.message || err));
+      } catch {
+        if (!stopped) toast.error('Automatic backup failed. Open Settings → Data Management for details.');
       } finally {
         busy = false;
       }
