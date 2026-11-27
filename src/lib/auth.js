@@ -9,6 +9,7 @@
 import { runTx } from '../db/idb.js';
 import { hashPassword, randomSalt, safeEqual, toHexBytes } from './hash.js';
 import { nowIso, uid } from './utils.js';
+import { isDefaultCredential } from './defaults.js';
 
 const SESSION_KEY = 'kheral_session_v2';
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
@@ -73,11 +74,14 @@ export async function login(usernameIn, password) {
 
   remove(LOCK_KEY);
   // Upgrade the original shared-salt owner hash to a per-user random salt on first sign-in.
+  const isDefault = isDefaultCredential(username, password);
   const upgrade = user.bootstrap ? { salt: randomSalt() } : null;
   if (upgrade) upgrade.hash = hashPassword(upgrade.salt, username, password);
   await runTx(['users', 'auditLog'], 'readwrite', async (t) => {
     const u = await t.get('users', user.id);
     if (upgrade) { u.salt = upgrade.salt; u.hash = upgrade.hash; delete u.bootstrap; }
+    // Re-derived from the password actually typed, so the warning is shown exactly when the shared password is in use.
+    u.defaultPassword = isDefault;
     u.lastLoginAt = nowIso();
     await t.put('users', u);
     await t.put('auditLog', auditEntry(u, 'login', u.username + ' signed in'));

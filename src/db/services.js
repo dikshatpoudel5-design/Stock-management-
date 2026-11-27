@@ -11,6 +11,7 @@ import { AppError, requirePerm, can } from '../lib/permissions.js';
 import { buildLedger, billTotals, effectiveUnitPrice, allocate, openDocsOf } from '../lib/ledger.js';
 import { clean, norm, normPhone, nowIso, productLabel, round2, seqNo, uid, money } from '../lib/utils.js';
 import { hashPassword, randomSalt, safeEqual } from '../lib/hash.js';
+import { isDefaultCredential, passwordProblem } from '../lib/defaults.js';
 
 const fail = (msg) => { throw new AppError(msg); };
 const METHODS = ['cash', 'qr', 'bank'];
@@ -860,9 +861,10 @@ export function voidExpense(user, id, reasonIn) {
 
 /* ======================= USERS & SETTINGS ======================= */
 
-function validPassword(pw) {
-  if (typeof pw !== 'string' || pw.length < 8) fail('Password must be at least 8 characters.');
-  if (pw.length > 128) fail('Password is too long.');
+function validPassword(pw, username) {
+  const problem = passwordProblem(pw, username);
+  if (problem) fail(problem);
+  if (isDefaultCredential(username, pw)) fail('You cannot use the original shared password. Choose a new one.');
   return pw;
 }
 function validUsername(u) {
@@ -877,7 +879,7 @@ export function createUser(user, input) {
   const name = text(input.name, 'Full name', { required: true, max: 80 });
   if (!['owner', 'manager', 'sales', 'inventory'].includes(input.role)) fail('Choose a role.');
   const salt = randomSalt();
-  const hash = hashPassword(salt, username, validPassword(input.password));
+  const hash = hashPassword(salt, username, validPassword(input.password, username));
   return runTx(['users', 'auditLog'], 'readwrite', async (t) => {
     if ((await t.byIndex('users', 'username', username)).length) fail('User ID “' + username + '” is already taken.');
     const u = { id: uid(), username, name, role: input.role, salt, hash, active: true, createdAt: nowIso(), createdBy: user.id, mustChangePassword: true };
@@ -910,13 +912,13 @@ export function updateUser(user, id, input) {
 
 export function resetPassword(user, id, newPassword) {
   requirePerm(user, 'users.manage');
-  validPassword(newPassword);
   return runTx(['users', 'auditLog'], 'readwrite', async (t) => {
     const u = await getOr(t, 'users', id, 'User');
+    validPassword(newPassword, u.username);
     u.salt = randomSalt();
     u.hash = hashPassword(u.salt, u.username, newPassword);
     u.mustChangePassword = u.id !== user.id;
-    delete u.defaultPassword;
+    u.defaultPassword = false; // verified above: the new password is not the shared one
     u.sessionVersion = (u.sessionVersion || 0) + 1;
     await t.put('users', u);
     await audit(t, user, 'user.password_reset', 'user', id, 'Password reset for ' + u.username);
@@ -924,16 +926,18 @@ export function resetPassword(user, id, newPassword) {
   });
 }
 
-export function changeOwnPassword(user, current, next) {
-  validPassword(next);
-  if (current === next) fail('The new password must be different.');
+export function changeOwnPassword(user, current, next, confirm) {
+  if (typeof confirm === 'string' && confirm !== next) fail('The new password and its confirmation do not match.');
+  if (current === next) fail('The new password must be different from the current one.');
   return runTx(['users', 'auditLog'], 'readwrite', async (t) => {
     const u = await getOr(t, 'users', user.id, 'User');
     if (!safeEqual(hashPassword(u.salt, u.username, current), u.hash)) fail('Current password is incorrect.');
+    validPassword(next, u.username);
     u.salt = randomSalt();
     u.hash = hashPassword(u.salt, u.username, next);
     u.mustChangePassword = false;
-    delete u.defaultPassword;
+    u.defaultPassword = false; // verified: next is not the shared password
+    u.passwordChangedAt = nowIso();
     await t.put('users', u);
     await audit(t, user, 'user.password_change', 'user', u.id, u.username + ' changed their password');
     return { id: u.id };
@@ -942,7 +946,7 @@ export function changeOwnPassword(user, current, next) {
 
 export const DEFAULT_SETTINGS = {
   shopName: 'Kheral Impourium', tagline: 'Tyre Stock & Sales', address: '', phone: '', pan: '',
-  invoiceFooter: 'Thank you for your business.', receiptWidth: '80', defaultMinStock: 2
+  invoiceFooter: 'Thank you for your business.', receiptWidth: '80', defaultMinStock: 2, storageWarnPct: 90
 };
 
 export function updateSettings(user, input) {
@@ -957,8 +961,10 @@ export function updateSettings(user, input) {
     pan,
     invoiceFooter: text(input.invoiceFooter, 'Invoice footer', { max: 200 }),
     receiptWidth: input.receiptWidth === '58' ? '58' : '80',
-    defaultMinStock: intQty(input.defaultMinStock ?? 0, 'Default minimum stock', { min: 0 })
+    defaultMinStock: intQty(input.defaultMinStock ?? 0, 'Default minimum stock', { min: 0 }),
+    storageWarnPct: intQty(input.storageWarnPct ?? 90, 'Storage warning level', { min: 50 })
   };
+  if (s.storageWarnPct > 99) fail('Storage warning level must be between 50 and 99%.');
   return runTx(['meta', 'auditLog'], 'readwrite', async (t) => {
     await t.put('meta', { id: 'settings', ...s });
     await audit(t, user, 'settings.update', 'settings', 'settings', 'Updated shop settings');

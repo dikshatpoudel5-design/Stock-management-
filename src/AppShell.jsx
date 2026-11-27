@@ -8,6 +8,8 @@ import {
 import { useRoute } from './state/router.js';
 import { useSession } from './state/session.js';
 import { useData } from './state/data.jsx';
+import { useToast } from './state/toast.jsx';
+import { useBackupScheduler } from './state/backupScheduler.js';
 import { ROLES } from './lib/permissions.js';
 import PrintDoc from './print/PrintDoc.jsx';
 import { PrintCtx } from './print/printing.js';
@@ -99,11 +101,17 @@ export default function AppShell() {
   const route = useRoute();
   const [menu, setMenu] = useState(false);
   const [printDoc, setPrintDoc] = useState(null);
+  const toast = useToast();
+  useBackupScheduler(toast);
 
   useEffect(() => { setMenu(false); }, [route.path]);
   useEffect(() => {
     if (!route.parts.length) location.replace('#/dashboard');
   }, [route.parts.length]);
+  // A temporary password must be changed first: keep the address on Settings so the post-change redirect lands on the dashboard.
+  useEffect(() => {
+    if (user.mustChangePassword && route.path !== '/settings') location.replace('#/settings');
+  }, [user.mustChangePassword, route.path]);
 
   function print(doc) {
     flushSync(() => setPrintDoc(doc));

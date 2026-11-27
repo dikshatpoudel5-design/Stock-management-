@@ -4,7 +4,7 @@ import { EditIcon, PlusIcon, PrintIcon } from '../components/icons.jsx';
 import { useData } from '../state/data.jsx';
 import { useSession } from '../state/session.js';
 import { usePrint } from '../print/printing.js';
-import { navigate } from '../state/router.js';
+import { navigate, useRoute } from '../state/router.js';
 import { ADJUST_REASONS, adjustStock, createProduct, setProductArchived, updateProduct } from '../db/services.js';
 import { clean, fmtDateTime, matches, money, productLabel, sumBy, tokensOf, uid, uniq } from '../lib/utils.js';
 
@@ -32,7 +32,8 @@ export function ProductsPage() {
   const { can } = useSession();
   const print = usePrint();
   const [q, setQ] = useState('');
-  const [filter, setFilter] = useState('all');
+  const route = useRoute();
+  const [filter, setFilter] = useState(() => route.query.filter || 'all');
   const [brand, setBrand] = useState('');
   const [category, setCategory] = useState('');
   const [vehicle, setVehicle] = useState('');
@@ -52,9 +53,11 @@ export function ProductsPage() {
     all: live.length,
     low: live.filter((p) => p.qty > 0 && p.qty <= p.minStock).length,
     out: live.filter((p) => p.qty <= 0).length,
-    archived: base.length - live.length
+    archived: base.length - live.length,
+    noprice: live.filter((p) => !p.sellingPrice || (viewCost && !p.costPrice)).length
   };
   const rows = filter === 'archived' ? base.filter((p) => p.archived)
+    : filter === 'noprice' ? live.filter((p) => !p.sellingPrice || (viewCost && !p.costPrice))
     : filter === 'low' ? live.filter((p) => p.qty > 0 && p.qty <= p.minStock)
       : filter === 'out' ? live.filter((p) => p.qty <= 0) : live;
   const [shown, more] = useShowMore(rows, 60);
@@ -100,7 +103,7 @@ export function ProductsPage() {
           </select>
         </div>
         <Chips label="Stock filter" value={filter} onChange={setFilter}
-          options={[['all', 'All items', counts.all], ['low', 'Low stock', counts.low], ['out', 'Out of stock', counts.out], ['archived', 'Archived', counts.archived]]} />
+          options={[['all', 'All items', counts.all], ['low', 'Low stock', counts.low], ['out', 'Out of stock', counts.out], ['noprice', 'Price missing', counts.noprice], ['archived', 'Archived', counts.archived]]} />
         {readout && <p className="readout" role="status">{readout}</p>}
       </div>
 

@@ -9,7 +9,7 @@
 | Calculations | `src/lib/ledger.js` (pure functions, unit-tested) | Balances, payment status, reports. Nothing on screen is a typed-in total |
 | Sign-in | `src/lib/auth.js` | Per-user salted, iterated SHA-256 hashes stored in IndexedDB. Session marker in `sessionStorage` (per tab, 12 h) |
 | Undo | In-browser snapshots (daily + before restore/import, 14 kept) | Lost if browser data is cleared |
-| Backups | JSON download, or automatic daily file in a chosen folder (Chrome/Edge) | The only protection against a wiped browser or a dead disk |
+| Backups | `src/db/backup.js`: versioned JSON files (SHA-256 checksum) written to a chosen folder on a daily/weekly schedule **while the app is open** (Chrome/Edge File System Access API), or downloaded on demand. History kept per device | The only protection against a wiped browser or a dead disk. Nothing runs while the browser is closed — a server/cloud backup is the future option |
 
 **Not synced.** Two computers each have their own separate database. Opening the app on another PC does not show this PC's records.
 

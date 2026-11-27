@@ -7,13 +7,8 @@ import { getDB, requestPersistence, runTx } from './idb.js';
 import { autoSnapshotIfDue } from './backup.js';
 import { DEFAULT_SETTINGS } from './services.js';
 import { clean, norm, nowIso, plural, round2, uid } from '../lib/utils.js';
+import { OWNER_BOOTSTRAP } from '../lib/defaults.js';
 
-/* Salt + hash of the original owner login (prabhupada108). The password itself is not in the code. */
-const OWNER_BOOTSTRAP = {
-  username: 'prabhupada108',
-  salt: 'kheral-impourium::auth::v1',
-  hash: 'c9180b2b5ac7dd0158c4df551e7a9156fb75fb7fd0c72241e099b3e1844a96f7'
-};
 const LEGACY_KEYS = { stock: 'kheral_stock_v1', sales: 'kheral_sales_v1', billNo: 'kheral_billno_v1' };
 const SYSTEM = { id: 'system', name: 'System (data import)' };
 

@@ -4,7 +4,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { readAll } from '../db/idb.js';
 import { initDatabase } from '../db/init.js';
-import { writeFolderBackup } from '../db/backup.js';
 import { DEFAULT_SETTINGS } from '../db/services.js';
 import { buildLedger } from '../lib/ledger.js';
 
@@ -33,7 +32,6 @@ function shape(raw) {
 export function DataProvider({ children }) {
   const [state, setState] = useState({ status: 'loading', data: null, init: null, error: null });
   const channel = useRef(null);
-  const backupTimer = useRef(null);
 
   const reload = useCallback(async () => {
     const raw = await readAll(LOAD);
@@ -46,7 +44,6 @@ export function DataProvider({ children }) {
       .then(async (init) => {
         const raw = await readAll(LOAD);
         if (alive) setState({ status: 'ready', data: shape(raw), init, error: null });
-        writeFolderBackup().catch(() => {});
       })
       .catch((error) => alive && setState({ status: 'error', data: null, init: null, error }));
     try {
@@ -62,13 +59,11 @@ export function DataProvider({ children }) {
     };
   }, [reload]);
 
-  /* Run a service, then refresh all screens (this tab and others) and schedule a folder backup. */
+  /* Run a service, then refresh all screens (this tab and others). */
   const run = useCallback(async (fn, ...args) => {
     const result = await fn(...args);
     await reload();
     try { channel.current?.postMessage('changed'); } catch { /* ignore */ }
-    clearTimeout(backupTimer.current);
-    backupTimer.current = setTimeout(() => { writeFolderBackup().catch(() => {}); }, 20000);
     return result;
   }, [reload]);
 

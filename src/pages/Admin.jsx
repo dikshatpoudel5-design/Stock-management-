@@ -1,10 +1,13 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Empty, Field, Modal, PageHead, SearchBox, useAction, useShowMore } from '../components/ui.jsx';
 import { PlusIcon } from '../components/icons.jsx';
 import { useData } from '../state/data.jsx';
 import { useSession } from '../state/session.js';
 import { changeOwnPassword, createUser, resetPassword, updateSettings, updateUser } from '../db/services.js';
 import { ROLES } from '../lib/permissions.js';
+import { passwordProblem } from '../lib/defaults.js';
+import { useToast } from '../state/toast.jsx';
+import { navigate } from '../state/router.js';
 import { fmtDateTime, matches, tokensOf } from '../lib/utils.js';
 
 const ROLE_HELP = {
@@ -38,7 +41,7 @@ function UserForm({ target, onClose }) {
         <Field label="Role" id="u-role" hint={ROLE_HELP[f.role]}>
           <select id="u-role" className="input" {...bind('role')}>{Object.entries(ROLES).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select>
         </Field>
-        {!target && <Field label="Temporary password" req id="u-pw" hint="At least 8 characters. They must change it at first sign-in."><input id="u-pw" className="input" type="password" autoComplete="new-password" {...bind('password')} /></Field>}
+        {!target && <Field label="Temporary password" req id="u-pw" hint="At least 8 characters with a letter and a number. They must change it at first sign-in."><input id="u-pw" className="input" type="password" autoComplete="new-password" {...bind('password')} /></Field>}
         {target && <label className="check"><input type="checkbox" checked={f.active} onChange={(e) => setF((x) => ({ ...x, active: e.target.checked }))} /> Account active (untick to block sign-in)</label>}
       </form>
       {target && (
@@ -116,21 +119,41 @@ export function AuditPage() {
 }
 
 export function SettingsPage() {
-  const { data } = useData();
+  const { data, run } = useData();
   const { user, can } = useSession();
+  const toast = useToast();
   const [act, busy] = useAction();
   const [s, setS] = useState(() => ({ ...data.settings }));
   const [pw, setPw] = useState({ current: '', next: '', again: '' });
   const [pwErr, setPwErr] = useState('');
+  const [pwState, setPwState] = useState('idle'); // idle | saving | done
+  const redirectTimer = useRef(null);
+  useEffect(() => () => clearTimeout(redirectTimer.current), []);
   const bind = (k) => ({ value: s[k] ?? '', onChange: (e) => setS((x) => ({ ...x, [k]: e.target.value })) });
   const editable = can('settings.edit');
 
   async function changePw(e) {
     e.preventDefault();
     setPwErr('');
-    if (pw.next !== pw.again) return setPwErr('The new passwords do not match.');
-    const r = await act(changeOwnPassword, [user, pw.current, pw.next], 'Password changed.');
-    if (r) setPw({ current: '', next: '', again: '' });
+    if (!pw.current) return setPwErr('Enter your current password.');
+    const problem = passwordProblem(pw.next, user.username);
+    if (problem) return setPwErr(problem);
+    if (pw.next !== pw.again) return setPwErr('The new password and its confirmation do not match.');
+    if (pwState !== 'idle') return;
+    setPwState('saving');
+    try {
+      // Resolves only after the new password hash is durably committed and screens are reloaded.
+      await run(changeOwnPassword, user, pw.current, pw.next, pw.again);
+    } catch (err) {
+      setPwState('idle');
+      setPwErr((err?.message || 'Password was not changed.') + ' Please try again.');
+      return;
+    }
+    setPw({ current: '', next: '', again: '' });
+    setPwState('done');
+    toast.ok('Password changed successfully!');
+    // Same session continues (no sign-out); go to the dashboard after a short pause.
+    redirectTimer.current = setTimeout(() => navigate('/dashboard'), 1500);
   }
 
   return (
@@ -142,11 +165,12 @@ export function SettingsPage() {
         <p className="muted sm">Signed in as <strong>{user.username}</strong> ({ROLES[user.role]}).</p>
         <div className="form-grid3">
           <Field label="Current password" id="pw-c"><input id="pw-c" className="input" type="password" autoComplete="current-password" value={pw.current} onChange={(e) => setPw((x) => ({ ...x, current: e.target.value }))} /></Field>
-          <Field label="New password" id="pw-n" hint="At least 8 characters"><input id="pw-n" className="input" type="password" autoComplete="new-password" value={pw.next} onChange={(e) => setPw((x) => ({ ...x, next: e.target.value }))} /></Field>
+          <Field label="New password" id="pw-n" hint="At least 8 characters, with a letter and a number"><input id="pw-n" className="input" type="password" autoComplete="new-password" value={pw.next} onChange={(e) => setPw((x) => ({ ...x, next: e.target.value }))} /></Field>
           <Field label="New password again" id="pw-a"><input id="pw-a" className="input" type="password" autoComplete="new-password" value={pw.again} onChange={(e) => setPw((x) => ({ ...x, again: e.target.value }))} /></Field>
         </div>
-        {pwErr && <p className="err-msg">{pwErr}</p>}
-        <div><button type="submit" className="btn" disabled={busy || !pw.current || !pw.next}>Change password</button></div>
+        {pwErr && <p className="err-msg" role="alert">{pwErr}</p>}
+        {pwState === 'done' && <p className="ok-msg" role="status">Password changed successfully! Taking you to the dashboard…</p>}
+        <div><button type="submit" className="btn" disabled={pwState !== 'idle' || !pw.current || !pw.next}>{pwState === 'saving' ? 'Saving…' : pwState === 'done' ? 'Saved' : 'Change password'}</button></div>
       </form>
 
       <form className="card pad stack-sm" onSubmit={(e) => { e.preventDefault(); act(updateSettings, [user, s], 'Settings saved.'); }} noValidate>
@@ -161,6 +185,7 @@ export function SettingsPage() {
             <Field label="Shop PAN / VAT no." id="st-pan" hint="9 digits; printed on invoices if set"><input id="st-pan" className="input" inputMode="numeric" maxLength={9} {...bind('pan')} /></Field>
             <Field label="Receipt printer width" id="st-w"><select id="st-w" className="input" {...bind('receiptWidth')}><option value="80">80 mm</option><option value="58">58 mm</option></select></Field>
             <Field label="Default minimum stock for new products" id="st-min"><input id="st-min" className="input" type="number" min="0" step="1" {...bind('defaultMinStock')} /></Field>
+            <Field label="Warn when browser storage is this full (%)" id="st-store" hint="50–99. Default 90."><input id="st-store" className="input" type="number" min="50" max="99" step="1" {...bind('storageWarnPct')} /></Field>
             <Field label="Invoice footer" id="st-foot"><input id="st-foot" className="input" {...bind('invoiceFooter')} /></Field>
           </div>
           <p className="note">Invoices printed by this app are ordinary sales invoices. They have not been verified against Nepal IRD tax-invoice / VAT-bill requirements (e.g. IRD-approved billing software, buyer PAN, VAT breakdown). Use your IRD-registered bill book or approved software where a tax invoice is legally required.</p>

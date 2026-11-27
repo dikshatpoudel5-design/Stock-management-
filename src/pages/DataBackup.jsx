@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { PageHead, useConfirm, Loading } from '../components/ui.jsx';
+import { Field, PageHead, useConfirm, Loading } from '../components/ui.jsx';
 import { DownloadIcon, UploadIcon } from '../components/icons.jsx';
 import { useData } from '../state/data.jsx';
 import { useSession } from '../state/session.js';
 import { useToast } from '../state/toast.jsx';
 import {
-  chooseBackupFolder, createSnapshot, downloadBackup, downloadText, folderBackupSupported, folderStatus, forgetBackupFolder,
-  getLocal, getSnapshotBackup, listSnapshots, restoreBackup, validateBackup, writeFolderBackup
+  chooseBackupFolder, createSnapshot, downloadText, folderBackupSupported, forgetBackupFolder, getSnapshotBackup, listFolderBackups,
+  listSnapshots, readFolderBackup, restoreBackup, runBackup, SCHEDULES, setBackupConfig, validateBackup
 } from '../db/backup.js';
-import { storageEstimate, requestPersistence } from '../db/idb.js';
+import { requestPersistence } from '../db/idb.js';
+import { formatBytes, readStorage, storageStatus } from '../lib/storageStatus.js';
+import { destinationText, useBackupOverview } from '../components/BackupStatus.jsx';
+import { BACKUP_EVENT } from '../state/backupScheduler.js';
 import { createCustomer, createProduct } from '../db/services.js';
 import { stockIntegrity } from '../lib/ledger.js';
 import { csvObjects, toCSV } from '../lib/csv.js';
@@ -167,51 +170,188 @@ function CsvImport() {
   );
 }
 
+function StorageCard() {
+  const { data } = useData();
+  const toast = useToast();
+  const [s, setS] = useState(null);
+  const load = useCallback(() => readStorage().then(setS), []);
+  useEffect(() => { load(); }, [load]);
+  if (!s) return <div className="card pad"><Loading text="Checking storage…" /></div>;
+  const st = storageStatus(s.estimate, data.settings.storageWarnPct);
+  async function ask() {
+    const r = await requestPersistence();
+    await load();
+    if (r.persisted) toast.ok('Permanent storage granted.');
+    else if (!r.supported) toast.info('This browser does not support permanent storage requests.');
+    else toast.info('The browser declined for now. Installing the app (install icon in the address bar) or bookmarking the page usually lets Chrome / Edge grant it.', 12000);
+  }
+  return (
+    <div className="card pad stack-sm">
+      <h2 className="h sub-title">Browser storage</h2>
+      {st.level === 'unknown' ? (
+        <p className="muted">This browser does not report storage usage, so the app cannot warn you before it fills up. Keep regular backup files.</p>
+      ) : (
+        <>
+          <div className="meter" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow={Math.round(st.pct)} aria-label="Storage used">
+            <span className={'meter-fill meter-' + st.level} style={{ width: Math.max(1, st.pct) + '%' }} />
+          </div>
+          <p>Using <strong>{formatBytes(st.usage)}</strong> of <strong>{formatBytes(st.quota)}</strong> available to this site ({st.pct < 0.1 ? '<0.1' : st.pct.toFixed(1)}%). {st.level === 'ok' ? <span className="ok-text">Healthy.</span> : st.level === 'warn' ? <span className="warn-text">Running low.</span> : <span className="due-text">Critically low — back up now.</span>}</p>
+          <p className="muted sm">You are warned on the dashboard when usage reaches {data.settings.storageWarnPct}% (change it in Settings) or less than 100 MB is left.</p>
+        </>
+      )}
+      <p className="sm">Permanent storage: {s.persisted == null ? 'not supported by this browser' : s.persisted ? <span className="ok-text">granted — the browser will not clear this data on its own when the disk is nearly full</span> : 'not granted yet (the browser may clear site data only under severe disk pressure)'}
+        {s.persisted === false && <> <button type="button" className="btn btn-ghost btn-xs" onClick={ask}>Request permanent storage</button></>}</p>
+    </div>
+  );
+}
+
+function BackupSettings({ info, refresh, onBackup, busy }) {
+  const { user } = useSession();
+  const toast = useToast();
+  const [schedule, setSchedule] = useState(info.cfg.schedule);
+  const [keep, setKeep] = useState(String(info.cfg.keep));
+  const supported = folderBackupSupported();
+  const dirty = schedule !== info.cfg.schedule || keep !== String(info.cfg.keep);
+
+  async function save() {
+    try {
+      await setBackupConfig(user, { schedule, keep: Number(keep) });
+      toast.ok('Backup settings saved: ' + SCHEDULES[schedule] + (Number(keep) ? ', keeping the latest ' + keep + ' files.' : ', keeping all files.'));
+      await refresh();
+    } catch (e) { toast.error(e.message); }
+  }
+  async function pickFolder() {
+    try {
+      const name = await chooseBackupFolder();
+      toast.ok('Backup folder set to “' + name + '”. Saving the first backup there now…');
+      await refresh();
+      await onBackup();
+    } catch (e) { if (e?.name !== 'AbortError') toast.error('Could not use that folder: ' + (e.message || e)); }
+  }
+  async function stopFolder() {
+    await forgetBackupFolder();
+    toast.info('Stopped using the folder. Files already saved there are kept.');
+    await refresh();
+  }
+
+  return (
+    <div className="card pad stack-sm">
+      <h2 className="h sub-title">Automatic backup</h2>
+      <div className="form-grid">
+        <Field label="Schedule" id="bk-sched" hint="Runs while the app is open in a browser tab.">
+          <select id="bk-sched" className="input" value={schedule} onChange={(e) => setSchedule(e.target.value)}>
+            {Object.entries(SCHEDULES).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+          </select>
+        </Field>
+        <Field label="Backup files to keep in the folder" id="bk-keep" hint="Older files are removed. 0 = keep every file.">
+          <input id="bk-keep" className="input" type="number" min="0" max="365" step="1" value={keep} onChange={(e) => setKeep(e.target.value)} />
+        </Field>
+      </div>
+      <div><button type="button" className="btn" disabled={!dirty} onClick={save}>Save backup settings</button></div>
+
+      <h3 className="label">Backup folder</h3>
+      {!supported ? (
+        <p className="note">This browser cannot save files to a folder automatically (only Chrome or Edge on a computer can). Scheduled backups are kept inside this browser as snapshots, and <strong>Back up now</strong> downloads a file — download one regularly and copy it to a USB drive or cloud folder.</p>
+      ) : info.folder.state === 'none' ? (
+        <div className="stack-xs">
+          <p className="muted sm">Choose a folder (ideally a USB drive, or a Google Drive / OneDrive folder that syncs to the cloud). Each backup is saved there as a new dated file.</p>
+          <div><button type="button" className="btn btn-amber" onClick={pickFolder}>Choose backup folder</button></div>
+        </div>
+      ) : (
+        <div className="stack-xs">
+          <p>Folder: <strong>{info.folder.name}</strong> — {info.folder.state === 'granted' ? <span className="ok-text">ready</span> : <span className="warn-text">waiting for your permission</span>}</p>
+          {info.folder.state !== 'granted' && <p className="muted sm">Browsers ask again for folder access after they restart. Until you allow it, scheduled backups are kept inside this browser. Press “Allow folder &amp; back up now”, or choose “Allow on every visit” when Chrome offers it.</p>}
+          <div className="row"><button type="button" className="btn btn-ghost btn-sm" onClick={pickFolder}>Change folder</button><button type="button" className="btn btn-ghost btn-sm" onClick={stopFolder}>Stop using folder</button></div>
+        </div>
+      )}
+      <div className="row">
+        <button type="button" className="btn btn-amber" disabled={busy} onClick={onBackup}><DownloadIcon />{busy ? 'Backing up…' : info.needsPermission ? 'Allow folder & back up now' : 'Back up now'}</button>
+        <span className="muted sm">{info.folderReady ? 'Saves a new file in “' + info.folderName + '”.' : 'Downloads a backup file (a one-off copy, not updated later).'}</span>
+      </div>
+    </div>
+  );
+}
+
+function BackupHistory({ history }) {
+  if (!history.length) return <p className="muted">No backups made on this computer yet.</p>;
+  return (
+    <div className="tbl-wrap">
+      <table className="rtable">
+        <thead><tr><th>Date &amp; time</th><th>Type</th><th>Saved to</th><th className="num">Size</th><th>Status</th></tr></thead>
+        <tbody>
+          {history.slice(0, 30).map((h) => (
+            <tr key={h.id}>
+              <td data-label="When">{fmtDateTime(h.at)}</td>
+              <td data-label="Type">{h.trigger === 'scheduled' ? 'Automatic' : 'Manual'}</td>
+              <td data-label="Saved to" className="sm">{destinationText(h) || '—'}{h.note && <div className="muted">{h.note}</div>}</td>
+              <td data-label="Size" className="num">{h.size ? formatBytes(h.size) : '—'}</td>
+              <td data-label="Status">
+                {h.status === 'success' ? <span className="badge badge-ok">Saved</span> : h.status === 'partial' ? <span className="badge badge-warn">Browser only</span> : <span className="badge badge-due">Failed</span>}
+                {h.status === 'failed' && <div className="due-text sm">{h.error}</div>}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 export default function DataPage() {
   const { data, ledger, reload } = useData();
   const { user, can } = useSession();
   const confirm = useConfirm();
   const toast = useToast();
+  const [info, refresh] = useBackupOverview();
   const [snaps, setSnaps] = useState(null);
-  const [folder, setFolder] = useState(null);
-  const [lastDl, setLastDl] = useState(null);
-  const [est, setEst] = useState(null);
-  const [persist, setPersist] = useState(null);
+  const [folderFiles, setFolderFiles] = useState(null);
+  const [restoreErr, setRestoreErr] = useState('');
   const [busy, setBusy] = useState(false);
   const file = useRef(null);
 
-  const refresh = useCallback(async () => {
-    setSnaps(await listSnapshots());
-    setFolder(await folderStatus().catch(() => ({ state: 'none' })));
-    setLastDl(await getLocal('lastDownloadAt'));
-    setEst(await storageEstimate());
-    setPersist(await requestPersistence());
-  }, []);
-  useEffect(() => { refresh().catch((e) => toast.error(e.message)); }, [refresh, toast]);
+  const loadSnaps = useCallback(async () => setSnaps(await listSnapshots()), []);
+  useEffect(() => { loadSnaps().catch((e) => toast.error(e.message)); }, [loadSnaps, toast]);
 
-  async function guarded(fn) {
+  async function backupNow() {
     setBusy(true);
-    try { await fn(); } catch (e) { if (e?.name !== 'AbortError') toast.error(e.message || String(e)); } finally { setBusy(false); refresh().catch(() => {}); }
+    try {
+      const e = await runBackup({ trigger: 'manual', interactive: true });
+      window.dispatchEvent(new CustomEvent(BACKUP_EVENT, { detail: e }));
+      if (e.status === 'success') toast.ok(e.destination === 'folder' ? 'Backup saved: ' + e.fileName + ' (' + formatBytes(e.size) + ').' : 'Backup downloaded: ' + e.fileName + '. Copy it somewhere safe.');
+      else toast.error('Backup failed: ' + e.error);
+      await refresh();
+    } finally { setBusy(false); }
   }
 
   async function restoreFrom(obj, label) {
-    let counts;
-    try { counts = validateBackup(obj); } catch (e) { toast.error(e.message); return; }
+    setRestoreErr('');
+    let check;
+    try { check = validateBackup(obj); } catch (e) { setRestoreErr(e.message); toast.error('Backup not restored — the file failed validation. Your current data is unchanged.'); return; }
+    const c = check.counts;
     const ok = await confirm({
       title: 'Restore ' + label + '?', danger: true, confirmText: 'Replace all data', typeToConfirm: 'RESTORE',
       body: (
         <div className="stack-sm">
-          <p>This <strong>replaces every record</strong> in this browser with the backup from <strong>{fmtDateTime(obj.exportedAt)}</strong>: {counts.products} products, {counts.sales} invoices, {counts.payments} payments, {counts.customers} customers, {counts.users} users.</p>
-          <p className="muted sm">A snapshot of the current data is taken first, so this can be undone from the snapshot list. User accounts and passwords also come from the backup.</p>
+          <p>This <strong>replaces every record</strong> in this browser with the backup from <strong>{fmtDateTime(obj.exportedAt)}</strong>:</p>
+          <p>{c.products} products • {c.stockMovements} stock movements • {c.sales} invoices • {c.payments} payments • {c.purchases} purchases • {c.customers} customers • {c.suppliers} suppliers • {c.expenses} expenses • {c.users} users</p>
+          {check.warnings.map((w) => <p key={w} className="warn-msg">{w}</p>)}
+          <p className="muted sm">A snapshot of your current data is taken first, so this can be undone. The restore is all-or-nothing: if anything fails, your current data stays exactly as it is. User accounts and passwords also come from the backup.</p>
         </div>
       )
     });
     if (!ok) return;
-    await guarded(async () => {
+    setBusy(true);
+    try {
       await restoreBackup(user, obj, label);
       await reload();
       toast.ok('Restored ' + label + '.');
-    });
+    } catch (e) {
+      setRestoreErr(e.message);
+      toast.error('Restore failed: ' + e.message);
+    } finally {
+      setBusy(false);
+      loadSnaps().catch(() => {});
+    }
   }
 
   async function pickFile(e) {
@@ -219,87 +359,104 @@ export default function DataPage() {
     e.target.value = '';
     if (!f) return;
     let obj;
-    try { obj = JSON.parse(await f.text()); } catch { toast.error('That file is not valid JSON.'); return; }
+    try { obj = JSON.parse(await f.text()); } catch {
+      setRestoreErr('“' + f.name + '” is not valid JSON — it is damaged or not a backup file.');
+      toast.error('Backup not restored — the file is damaged. Your current data is unchanged.');
+      return;
+    }
     await restoreFrom(obj, 'file ' + f.name);
   }
 
+  async function showFolder() {
+    try { setFolderFiles(await listFolderBackups({ interactive: true })); } catch (e) { toast.error(e.message); }
+  }
+
+  async function restoreFolderFile(name) {
+    try { await restoreFrom(await readFolderBackup(name), 'file ' + name); } catch (e) { setRestoreErr(e.message); toast.error(e.message); }
+  }
+
+  async function restoreSnapshot(s) {
+    const b = await getSnapshotBackup(s.id);
+    if (b.legacyLocalStorage) { toast.info('This snapshot holds the raw data from the previous version; download it to keep a copy.'); return; }
+    await restoreFrom(b, 'snapshot of ' + fmtDateTime(s.at));
+  }
+
   const exports = exportsFor(data, ledger, can);
-  const lastFile = [lastDl, folder?.lastAt].filter(Boolean).sort().pop();
+  if (!info) return <Loading />;
 
   return (
     <section className="stack">
-      <PageHead title="Backup & Data" sub="Your records are stored in this browser’s local database on this computer." />
-
-      <div className="card pad stack-sm">
-        <h2 className="h sub-title">Where your data lives</h2>
-        <ul className="plain-list">
-          <li>Records are saved in this browser (IndexedDB) on <strong>this computer only</strong>. They are <strong>not</strong> synced to other computers or phones.</li>
-          <li>Clearing browser data, “reset browser”, uninstalling the browser or a disk failure deletes them — <strong>keep backup files outside the browser</strong>.</li>
-          <li>Persistent storage: {persist == null ? '…' : persist.persisted ? <span className="ok-text">granted (the browser will not auto-delete under low disk space)</span> : <span className="warn-text">not granted — back up more often</span>}{est?.usage != null && <> • Using {(est.usage / 1048576).toFixed(1)} MB</>}</li>
-          <li>Last backup file saved: <strong>{lastFile ? fmtDateTime(lastFile) : 'never'}</strong></li>
-        </ul>
-      </div>
+      <PageHead title="Backup & Data" sub="Records are stored in this browser on this computer only. Backups protect them if the browser data is cleared or the computer fails." />
 
       <div className="two-col">
-        <div className="card pad stack-sm">
-          <h2 className="h sub-title">Backup file</h2>
-          <p className="muted sm">A complete copy of all records (includes user accounts and password hashes — keep it private). Copy it to a USB drive or Google Drive.</p>
-          <div className="row">
-            <button type="button" className="btn btn-amber" disabled={busy} onClick={() => guarded(async () => { const b = await downloadBackup(); toast.ok('Backup downloaded (' + b.counts.sales + ' invoices, ' + b.counts.products + ' products).'); })}><DownloadIcon />Download full backup (.json)</button>
+        <BackupSettings info={info} refresh={refresh} onBackup={backupNow} busy={busy} />
+        <div className="stack">
+          <div className="card pad stack-sm">
+            <h2 className="h sub-title">Status</h2>
+            <p>Last successful backup: <strong>{info.lastDurable ? fmtDateTime(info.lastDurable.at) : 'never'}</strong>{info.lastDurable && <span className="muted sm"> — {destinationText(info.lastDurable)}</span>}</p>
+            <p>Automatic backup: <strong>{info.mode}</strong></p>
+            <p className="note">Automatic backups only run while this app is open in a browser tab — at sign-in, every few minutes when one is due, and when you return to the tab. Nothing can run while the browser is closed. For backups that run without the app open, a server/cloud backup is needed in future (see docs/PRODUCTION-ARCHITECTURE.md).</p>
           </div>
-          {can('data.restore') && (
-            <>
-              <h3 className="label">Restore from a backup file</h3>
-              <div className="row"><button type="button" className="btn btn-ghost" disabled={busy} onClick={() => file.current?.click()}><UploadIcon />Choose backup file…</button></div>
-              <input ref={file} type="file" accept=".json,application/json" hidden onChange={pickFile} />
-            </>
-          )}
-        </div>
-        <div className="card pad stack-sm">
-          <h2 className="h sub-title">Automatic backup to a folder</h2>
-          {!folderBackupSupported() ? <p className="muted sm">Your browser cannot write to folders. Use Chrome or Edge on a computer, or download backup files regularly.</p> : (
-            <>
-              <p className="muted sm">Writes <code>kheral-backup-YYYY-MM-DD.json</code> to a folder you choose (e.g. a USB drive or a Google Drive / OneDrive folder) after changes and when the app opens.</p>
-              {folder?.state === 'none' && <div className="row"><button type="button" className="btn btn-amber" disabled={busy} onClick={() => guarded(async () => { const n = await chooseBackupFolder(); toast.ok('Backups will be saved to “' + n + '”.'); })}>Choose backup folder</button></div>}
-              {folder && folder.state !== 'none' && (
-                <div className="stack-sm">
-                  <p>Folder: <strong>{folder.name}</strong> • {folder.state === 'granted' ? <span className="ok-text">active</span> : <span className="warn-text">paused — browser needs your permission again</span>}<br /><span className="muted sm">Last written: {folder.lastAt ? fmtDateTime(folder.lastAt) : 'never'}</span></p>
-                  <div className="row">
-                    <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => guarded(async () => { if (await writeFolderBackup({ interactive: true })) toast.ok('Backup written to folder.'); else toast.error('Permission was not granted.'); })}>{folder.state === 'granted' ? 'Back up now' : 'Allow & back up now'}</button>
-                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => guarded(forgetBackupFolder)}>Stop using this folder</button>
-                  </div>
-                </div>
-              )}
-            </>
-          )}
+          <StorageCard />
         </div>
       </div>
 
       <div className="card pad stack-sm">
-        <h2 className="h sub-title">Snapshots (undo)</h2>
-        <p className="muted sm">Full copies kept inside this browser: one per day automatically and one before every restore or import (last 14 kept). Use them to undo a mistake. They do not protect against clearing browser data — that is what backup files are for.</p>
-        <div className="row"><button type="button" className="btn btn-ghost" disabled={busy} onClick={() => guarded(async () => { await createSnapshot('Manual by ' + user.name); toast.ok('Snapshot saved.'); })}>Take snapshot now</button></div>
-        {!snaps ? <Loading /> : snaps.length === 0 ? <p className="muted">No snapshots yet.</p> : (
-          <div className="tbl-wrap">
-            <table className="rtable">
-              <thead><tr><th>Taken</th><th>Reason</th><th>Contents</th><th><span className="sr">Actions</span></th></tr></thead>
-              <tbody>
-                {snaps.map((s) => (
-                  <tr key={s.id}>
-                    <td data-label="Taken">{fmtDateTime(s.at)}</td>
-                    <td data-label="Reason">{s.reason}</td>
-                    <td data-label="Contents" className="sm">{s.counts ? Object.entries(s.counts).filter(([k]) => ['products', 'sales', 'payments', 'customers'].includes(k)).map(([k, v]) => v + ' ' + k).join(', ') : ''}</td>
-                    <td className="actions">
-                      <button type="button" className="btn btn-ghost btn-sm" onClick={() => guarded(async () => { const b = await getSnapshotBackup(s.id); downloadText('kheral-snapshot-' + s.at.slice(0, 10) + '.json', JSON.stringify(b, null, 1)); })}>Download</button>
-                      {can('data.restore') && <button type="button" className="btn btn-ghost btn-sm btn-del" disabled={busy} onClick={() => guarded(async () => { const b = await getSnapshotBackup(s.id); if (b.legacyLocalStorage) { toast.info('This snapshot is the raw data from the previous version; download it to keep a copy.'); return; } await restoreFrom(b, 'snapshot of ' + fmtDateTime(s.at)); })}>Restore</button>}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
+        <h2 className="h sub-title">Backup history</h2>
+        <BackupHistory history={info.history} />
       </div>
+
+      {can('data.restore') && (
+        <div className="card pad stack-sm">
+          <h2 className="h sub-title">Restore</h2>
+          <p className="muted sm">Every file is checked before anything changes: format, checksum (detects damaged or edited files), duplicate records and broken links between records. Invalid files are rejected and your data is left untouched.</p>
+          <div className="row">
+            <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => file.current?.click()}><UploadIcon />Restore from a backup file…</button>
+            {info.folder.state !== 'none' && <button type="button" className="btn btn-ghost" disabled={busy} onClick={showFolder}>Show backups in folder</button>}
+            <input ref={file} type="file" accept=".json,application/json" hidden onChange={pickFile} />
+          </div>
+          {restoreErr && <pre className="err-msg pre" role="alert">{restoreErr}</pre>}
+          {folderFiles && (folderFiles.length === 0 ? <p className="muted">No backup files in the folder yet.</p> : (
+            <div className="tbl-wrap">
+              <table className="rtable">
+                <thead><tr><th>File</th><th>Saved</th><th className="num">Size</th><th><span className="sr">Actions</span></th></tr></thead>
+                <tbody>{folderFiles.map((f) => (
+                  <tr key={f.name}>
+                    <td data-label="File" className="mono">{f.name}</td>
+                    <td data-label="Saved">{fmtDateTime(f.modified)}</td>
+                    <td data-label="Size" className="num">{formatBytes(f.size)}</td>
+                    <td className="actions"><button type="button" className="btn btn-ghost btn-sm btn-del" disabled={busy} onClick={() => restoreFolderFile(f.name)}>Restore</button></td>
+                  </tr>
+                ))}</tbody>
+              </table>
+            </div>
+          ))}
+
+          <h3 className="label">Snapshots inside this browser (undo)</h3>
+          <p className="muted sm">Taken daily, before every restore or import, and when an automatic backup cannot reach the folder (last 14 kept). Lost if browser data is cleared.</p>
+          <div className="row"><button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={async () => { await createSnapshot('Manual by ' + user.name); toast.ok('Snapshot saved.'); loadSnaps(); }}>Take snapshot now</button></div>
+          {!snaps ? <Loading /> : snaps.length === 0 ? <p className="muted">No snapshots yet.</p> : (
+            <div className="tbl-wrap">
+              <table className="rtable">
+                <thead><tr><th>Taken</th><th>Reason</th><th>Contents</th><th><span className="sr">Actions</span></th></tr></thead>
+                <tbody>
+                  {snaps.map((s) => (
+                    <tr key={s.id}>
+                      <td data-label="Taken">{fmtDateTime(s.at)}</td>
+                      <td data-label="Reason">{s.reason}</td>
+                      <td data-label="Contents" className="sm">{s.counts ? Object.entries(s.counts).filter(([k]) => ['products', 'sales', 'payments', 'customers'].includes(k)).map(([k, v]) => v + ' ' + k).join(', ') : ''}</td>
+                      <td className="actions">
+                        <button type="button" className="btn btn-ghost btn-sm" onClick={async () => { const b = await getSnapshotBackup(s.id); downloadText('kheral-snapshot-' + s.at.slice(0, 10) + '.json', JSON.stringify(b)); }}>Download</button>
+                        <button type="button" className="btn btn-ghost btn-sm btn-del" disabled={busy} onClick={() => restoreSnapshot(s)}>Restore</button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="card pad stack-sm">
         <h2 className="h sub-title">Export to CSV (Excel)</h2>

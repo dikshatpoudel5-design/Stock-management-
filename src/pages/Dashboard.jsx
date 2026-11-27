@@ -6,7 +6,10 @@ import { useSession } from '../state/session.js';
 import { buildReport, monthlySales } from '../lib/ledger.js';
 import { daysBetween, dayKey, fmtDateTime, fmtMonthKey, METHOD_SHORT, money, plural, productLabel, sumBy, todayKey } from '../lib/utils.js';
 import { stockState, MOVE_LABEL } from './Products.jsx';
-import { folderStatus, getLocal } from '../db/backup.js';
+import BackupStatus from '../components/BackupStatus.jsx';
+import { formatBytes, readStorage, storageStatus } from '../lib/storageStatus.js';
+import { requestPersistence } from '../db/idb.js';
+import { useToast } from '../state/toast.jsx';
 
 /* Single-series monthly bar chart (validated colour, hover tooltip, screen-reader table). */
 function MonthlyChart({ series }) {
@@ -58,18 +61,34 @@ function MonthlyChart({ series }) {
 export default function Dashboard() {
   const { data, ledger, init } = useData();
   const { user, can } = useSession();
-  const [backup, setBackup] = useState(null);
+  const [storage, setStorage] = useState(null);
+  const [hideImport, setHideImport] = useState(() => { try { return !!sessionStorage.getItem('kheral_hide_import'); } catch { return false; } });
+  const toast = useToast();
   const today = todayKey();
   const fin = can('dashboard.finance');
   const r = useMemo(() => buildReport(data, ledger, today, today), [data, ledger, today]);
   const month = useMemo(() => buildReport(data, ledger, today.slice(0, 8) + '01', today), [data, ledger, today]);
   const series = useMemo(() => monthlySales(data.sales, data.returns, today.slice(0, 7), 12), [data.sales, data.returns, today]);
 
+  // Real storage usage vs quota — warn only when it is genuinely running out.
   useEffect(() => {
     let alive = true;
-    Promise.all([getLocal('lastDownloadAt'), folderStatus().catch(() => ({ state: 'none' }))]).then(([dl, fs]) => alive && setBackup({ dl, fs }));
+    readStorage().then((s) => alive && setStorage(s));
     return () => { alive = false; };
-  }, []);
+  }, [data]);
+  const store = storage ? storageStatus(storage.estimate, data.settings.storageWarnPct) : null;
+
+  async function askPersist() {
+    const res = await requestPersistence();
+    setStorage(await readStorage());
+    if (res.persisted) toast.ok('The browser will now keep this data even when the disk is nearly full.');
+    else toast.info('The browser declined. In Chrome or Edge, install the app (install icon in the address bar) or bookmark this page, then try again.', 12000);
+  }
+
+  function hideImportMsg() {
+    try { sessionStorage.setItem('kheral_hide_import', '1'); } catch { /* ignore */ }
+    setHideImport(true);
+  }
 
   const active = data.products.filter((p) => !p.archived);
   const low = active.filter((p) => p.qty > 0 && p.qty <= p.minStock);
@@ -80,18 +99,19 @@ export default function Dashboard() {
 
   const alerts = [];
   if (user.defaultPassword) alerts.push(['warn', <>You are using the original shared password. <a href="#/settings">Change it now</a>.</>]);
-  if (init?.migrated) alerts.push(['info', init.migrated + '. Please add purchase and selling prices to imported products.']);
-  if (init && !init.persistence?.persisted) alerts.push(['warn', 'The browser has not granted persistent storage, so it could clear data when the disk is nearly full. Keep regular backups.']);
-  if (can('data.export') && backup) {
-    const lastAt = [backup.dl, backup.fs?.lastAt].filter(Boolean).sort().pop();
-    if (!lastAt || Date.now() - Date.parse(lastAt) > 7 * 864e5) alerts.push(['warn', <>{lastAt ? 'No backup file saved for over 7 days.' : 'No backup file has been saved yet.'} <a href="#/data">Back up now</a> — data in this browser is lost if the browser data is cleared.</>]);
-    if (backup.fs?.state === 'prompt') alerts.push(['info', <>Automatic folder backup is paused until you allow it again. <a href="#/data">Resume</a>.</>]);
+  if (init?.migrated && !hideImport) alerts.push(['info', <>{init.migrated}. <button type="button" className="alert-btn" onClick={hideImportMsg}>OK, hide</button></>]);
+  if (store && (store.level === 'warn' || store.level === 'critical')) {
+    alerts.push([store.level === 'critical' ? 'bad' : 'warn', <>
+      Browser storage is {store.level === 'critical' ? 'almost completely' : ''} {Math.round(store.pct)}% full ({formatBytes(store.usage)} of {formatBytes(store.quota)}; {formatBytes(store.free)} left). New records may fail to save. Back up now and free up disk space.{' '}
+      {storage.persisted === false && <button type="button" className="alert-btn" onClick={askPersist}>Request permanent storage</button>}
+      <a className="alert-btn" href="#/data">Storage details</a>
+    </>]);
   }
   if (out.length) alerts.push(['bad', <><a href="#/products">{out.length} product(s) out of stock</a>: {out.slice(0, 4).map(productLabel).join(', ')}{out.length > 4 ? '…' : ''}</>]);
   if (low.length) alerts.push(['warn', <><a href="#/products">{low.length} product(s) low on stock</a>: {low.slice(0, 4).map((p) => productLabel(p) + ' (' + p.qty + ')').join(', ')}{low.length > 4 ? '…' : ''}</>]);
   if (can('customers.view') && overdue.length) alerts.push(['warn', <><a href="#/customers">{overdue.length} customer(s)</a> have dues older than 30 days ({money(sumBy(overdue, (o) => o.t.due))}).</>]);
   if (can('payments.view') && refundsOwed.length) alerts.push(['info', refundsOwed.length + ' invoice(s) have a refund due to the customer (' + money(sumBy(refundsOwed, (v) => v.refundDue)) + ').']);
-  if (can('products.edit') && noPrice.length) alerts.push(['info', <><a href="#/products">{noPrice.length} product(s)</a> have no selling price set.</>]);
+  if (can('products.edit') && noPrice.length) alerts.push(['info', <>{plural(noPrice.length, 'product')} {noPrice.length === 1 ? 'has' : 'have'} no selling price: {noPrice.slice(0, 3).map(productLabel).join(', ')}{noPrice.length > 3 ? '…' : ''}. <a className="alert-btn" href="#/products?filter=noprice">Set prices</a></>]);
 
   const recent = [
     ...(can('sales.view') ? data.sales.slice(0, 8).map((s) => ({ at: s.date, href: '#/sales/' + s.id, text: s.invoiceNo + ' • ' + s.customerName, amt: money(s.total), status: ledger.saleViews.get(s.id).status })) : []),
@@ -111,6 +131,8 @@ export default function Dashboard() {
           {alerts.map(([k, t], i) => <div key={i} className={'alert alert-' + k}><AlertIcon /><span>{t}</span></div>)}
         </div>
       )}
+
+      {can('data.export') && <BackupStatus />}
 
       <div className="stats4">
         <Stat k="Products" v={active.length} n={sumBy(active, (p) => Math.max(0, p.qty)) + ' units in stock'} href="#/products" />
